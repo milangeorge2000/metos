@@ -19,7 +19,8 @@ REPO = re.compile(r"[A-Za-z0-9][\w.-]*/[A-Za-z0-9][\w.-]*")
 
 # Short names. `streamed` models are bigger than memory and run on the Metos engine.
 CATALOG = {
-    "qwen3-coder-next": dict(repo="mlx-community/Qwen3-Coder-Next-4bit", gb=44.9, params="80B", streamed=True,
+    "qwen3-coder-next": dict(repo="mlx-community/Qwen3-Coder-Next-4bit", gb=45.8, params="80B", streamed=True,
+                             draft=("z-lab/Qwen3-Coder-Next-DFlash", "6d741db11b89d7ea80a423b109f0424817ce8f1b"),
                              about="Coding model. 80B in total, about 3B at work per token."),
     "qwen3-next": dict(repo="mlx-community/Qwen3-Next-80B-A3B-Instruct-4bit", gb=44.9, params="80B", streamed=True,
                        about="General assistant with the same 80B design."),
@@ -68,6 +69,21 @@ def folder(name):
 def packed(name):
     """Where the Metos engine keeps a model's experts, repacked for streaming."""
     return HOME / "packed" / f"{repo_of(name)}-3bit.experts"
+
+
+def draft_of(name):
+    """(repo, revision, folder) of the small model that guesses ahead for this one, or None."""
+    repo = repo_of(name)
+    for m in CATALOG.values():
+        if m["repo"] == repo and "draft" in m:
+            return (*m["draft"], HOME / "drafts" / m["draft"][0])
+    return None
+
+
+def drafter(name):
+    """The draft model's folder, if it has been downloaded."""
+    draft = draft_of(name)
+    return draft[2] if draft and (draft[2] / MANIFEST).exists() else None
 
 
 def need_space(folder, size):
@@ -135,6 +151,8 @@ def remove(name):
         raise ModelError(f"'{name}' is not on this Mac.")
     for file in (packed(name), packed(name).with_suffix(".json"), packed(name).with_suffix(".partial")):
         file.unlink(missing_ok=True)
+    if draft := draft_of(name):
+        shutil.rmtree(draft[2], ignore_errors=True)
 
 
 def search(text, limit=24):
@@ -157,47 +175,65 @@ class Pull:
         self.state, self.error = "starting", None
         self.done = self.total = 0
         self.speed = 0.0
-        self._process, self._cancelled = None, False
+        self._process, self._cancelled, self.dirs = None, False, []
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
     def _on_disk(self):
-        return sum(f.stat().st_blocks * 512 for f in self.dir.rglob("*") if f.is_file()) if self.dir.exists() else 0
+        return sum(f.stat().st_blocks * 512 for d in self.dirs if d.exists() for f in d.rglob("*") if f.is_file())
 
     def _run(self):
         try:
-            info = HfApi().model_info(self.repo, files_metadata=True)
-            want = [f for f in info.siblings if any(Path(f.rfilename).match(p) for p in FILES)]
-            if not any(f.rfilename.endswith(".safetensors") for f in want):
-                raise ModelError(f"{self.repo} has no safetensors weights.")
-            self.total = sum(f.size or 0 for f in want)
-            need_space(self.dir, self.total - self._on_disk())
-            if self._cancelled:
-                self.state = "cancelled"
-                return
+            parts = []  # (repo, revision, folder, files)
+            if not any(m["repo"] == self.repo for m in installed()):
+                parts.append((self.repo, None, self.dir))
+            if (draft := draft_of(self.repo)) and not drafter(self.repo):
+                parts.append(draft)
+            parts = [self._plan(*p) for p in parts]
+            self.dirs = [p[2] for p in parts]
+            self.total = sum(f.size or 0 for p in parts for f in p[3])
+            need_space(MODELS, self.total - self._on_disk())
             self.state = "downloading"
-            self._process = subprocess.Popen(
-                [sys.executable, "-m", "metos.fetch", self.repo, info.sha, str(self.dir)],
-                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-            seen, at = self._on_disk(), time.time()
-            while self._process.poll() is None:
-                time.sleep(0.5)
-                now, t = self._on_disk(), time.time()
-                self.speed = 0.8 * self.speed + 0.2 * max(now - seen, 0) / (t - at)
-                self.done, seen, at = min(now, self.total), now, t
-            if self._cancelled:
-                self.state = "cancelled"
-                return
-            if self._process.returncode:
-                lines = self._process.stderr.read().strip().splitlines()
-                raise ModelError(lines[-1] if lines else "The download stopped unexpectedly.")
-            for f in want:
-                if f.size is not None and (self.dir / f.rfilename).stat().st_size != f.size:
-                    raise ModelError(f"{f.rfilename} is incomplete. Run the download again to resume it.")
-            (self.dir / MANIFEST).write_text(json.dumps({"repo": self.repo, "revision": info.sha}))
+            for part in parts:
+                self._fetch(*part)
+                if self._cancelled:
+                    self.state = "cancelled"
+                    return
             self.done, self.state = self.total, "done"
         except Exception as e:
             self.state, self.error = "failed", str(e).splitlines()[0] if str(e) else type(e).__name__
+
+    @staticmethod
+    def _plan(repo, revision, folder):
+        info = HfApi().model_info(repo, revision=revision, files_metadata=True)
+        want = [f for f in info.siblings if any(Path(f.rfilename).match(p) for p in FILES)]
+        if not any(f.rfilename.endswith(".safetensors") for f in want):
+            raise ModelError(f"{repo} has no safetensors weights.")
+        return repo, info.sha, folder, want
+
+    def _fetch(self, repo, revision, folder, want):
+        if self._cancelled:
+            return
+        self._process = subprocess.Popen(
+            [sys.executable, "-m", "metos.fetch", repo, revision, str(folder)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        if self._cancelled:  # cancelled while it was starting
+            self._process.terminate()
+        seen, at = self._on_disk(), time.time()
+        while self._process.poll() is None:
+            time.sleep(0.5)
+            now, t = self._on_disk(), time.time()
+            self.speed = 0.8 * self.speed + 0.2 * max(now - seen, 0) / (t - at)
+            self.done, seen, at = min(now, self.total), now, t
+        if self._cancelled:
+            return
+        if self._process.returncode:
+            lines = self._process.stderr.read().strip().splitlines()
+            raise ModelError(lines[-1] if lines else "The download stopped unexpectedly.")
+        for f in want:
+            if f.size is not None and (folder / f.rfilename).stat().st_size != f.size:
+                raise ModelError(f"{f.rfilename} is incomplete. Run the download again to resume it.")
+        (folder / MANIFEST).write_text(json.dumps({"repo": repo, "revision": revision}))
 
     def cancel(self):
         self._cancelled = True

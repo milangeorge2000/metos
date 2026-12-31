@@ -106,3 +106,18 @@ def test_a_failed_download_is_not_listed(tmp_path, monkeypatch):
     partial.mkdir(parents=True)
     (partial / "config.json").write_text("{}")
     assert library.installed() == []
+
+
+def test_draft_model_belongs_to_its_model(tmp_path, monkeypatch):
+    monkeypatch.setattr(library, "HOME", tmp_path)
+    monkeypatch.setattr(library, "MODELS", tmp_path / "models")
+    assert library.draft_of("qwen3:4b") is None
+    folder = library.draft_of("qwen3-coder-next")[2]
+    folder.mkdir(parents=True)
+    assert library.drafter("qwen3-coder-next") is None  # not finished yet
+    (folder / library.MANIFEST).write_text("{}")
+    assert library.drafter("qwen3-coder-next") == folder
+    model = library.folder("qwen3-coder-next")
+    model.mkdir(parents=True)
+    library.remove("qwen3-coder-next")
+    assert not folder.exists() and not model.exists()

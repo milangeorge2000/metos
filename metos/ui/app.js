@@ -99,6 +99,7 @@ function renderStatus() {
   if (s && m) {
     kids.push(el("div", { class: "speed" }, s.tokens_per_second.toFixed(1), el("small", { textContent: " tokens/s" })));
     const rows = [["Answer", `${s.tokens} tokens`]];
+    if (s.drafted) rows.push(["Guesses that held", `${s.accepted} of ${s.drafted}`]);
     if (s.passes) rows.push(["Second looks", s.second_looks]);
     if (s.audits) rows.push(["Audits", s.audits], ["Mistakes repaired", s.rewinds]);
     if (s.picks) rows.push(["Experts ready in time", `${(100 * s.hit_rate).toFixed(0)}%`]);

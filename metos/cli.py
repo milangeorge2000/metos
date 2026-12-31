@@ -76,6 +76,8 @@ def cmd_run(a):
     rt = Runtime(a.memory)
     if library.find(a.model)["fit"] == "streamed" and not library.packed(a.model).exists():
         print("First run: repacking the experts for streaming. This takes a few minutes.", file=sys.stderr)
+    if library.draft_of(a.model) and not library.drafter(a.model):
+        print(f"Tip: `metos pull {a.model}` adds a small draft model that makes this one faster.", file=sys.stderr)
     print(f"Loading {a.model}...", file=sys.stderr)
     rt.load(a.model)
     history = [{"role": "system", "content": a.system}] if a.system else []

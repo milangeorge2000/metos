@@ -77,7 +77,7 @@ class Runtime:
         self.state = "loading"
         try:
             if info["fit"] == "streamed":
-                self._backend = Streamed(info["path"], self.memory_gb, self._prepare(info))
+                self._backend = Streamed(info["path"], self.memory_gb, self._prepare(info), library.drafter(info["repo"]))
             else:
                 self._backend = Whole(info["path"], self.memory_gb)
             self.model, self.state = info, "ready"
@@ -189,14 +189,14 @@ class Whole:
 class Streamed:
     """A model bigger than memory: the Metos engine."""
 
-    def __init__(self, path, memory_gb, packed):
+    def __init__(self, path, memory_gb, packed, drafter=None):
         from pathlib import Path
 
         from mlx_lm.utils import load_tokenizer
 
         from .engine import Engine
         self.tokenizer = load_tokenizer(Path(path), eos_token_ids=stop_tokens(Path(path)))
-        self.engine = Engine(path, memory_gb, packed=packed)
+        self.engine = Engine(path, memory_gb, packed=packed, drafter=drafter)
 
     def chat(self, r):
         from .engine import Settings
@@ -227,7 +227,7 @@ class Streamed:
 
     def about(self):
         e = self.engine
-        return {"engine": "metos", "resident_share": round(e.resident_share, 4), "experts": e.experts,
+        return {"engine": "metos", "drafts": bool(e.drafter), "resident_share": round(e.resident_share, 4), "experts": e.experts,
                 "resident_by_layer": (e.table > 0).sum(1).tolist()}
 
     def close(self):
