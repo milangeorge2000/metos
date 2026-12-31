@@ -1,0 +1,39 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "metos"
+dynamic = ["version"]
+description = "Run language models bigger than your Mac's memory: answer now, audit later."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+keywords = ["llm", "mlx", "apple-silicon", "mixture-of-experts", "local-ai"]
+classifiers = ["Operating System :: MacOS", "Programming Language :: Python :: 3"]
+dependencies = [
+  "mlx>=0.33",
+  "mlx-lm>=0.32.2",
+  "huggingface-hub>=1.0",
+  "numpy>=2.0",
+  "starlette>=0.45",
+  "uvicorn>=0.30",
+]
+
+[project.scripts]
+metos = "metos.cli:main"
+
+[dependency-groups]
+dev = ["pytest", "httpx"]
+
+[tool.hatch.version]
+path = "metos/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["metos"]
+
+[tool.hatch.build.targets.sdist]
+include = ["metos", "tests", "docs", "README.md", "LICENSE"]
+
+[tool.pytest.ini_options]
+pythonpath = [".", "tests"]
