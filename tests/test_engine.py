@@ -160,3 +160,21 @@ def test_drafts_never_change_the_text(checkpoint):
     assert 0 < stats.accepted < stats.drafted
     assert stats2.second_looks > 0
     e.close()
+
+
+def test_state_can_go_back_to_any_token(checkpoint):
+    folder, _ = checkpoint
+    e = engine(folder, 1.0)
+    e.exact(list(range(256)), e.model.make_cache())
+    block = [7, 3, 9, 4]
+    for kept in range(5):
+        a, b = e.model.make_cache(), e.model.make_cache()
+        for c in (a, b):
+            e.exact(PROMPT, c)
+        mx.eval(e.forward(block, a)[0])
+        e._keep(a, 4, kept)
+        for token in block[:kept]:
+            mx.eval(e.forward([token], b)[0])
+        x, y = e.forward([5], a)[0], e.forward([5], b)[0]
+        assert (mx.abs(x - y).max() / mx.abs(y).max()).item() < 2e-3, kept
+    e.close()

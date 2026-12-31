@@ -6,8 +6,8 @@ Look ahead    A token's path through the model cannot be known in advance, but i
               SSD while the GPU works. Picks that still are not in memory are skipped.
 Second look   When the model is unsure about a token, that one token is computed again with
               everything the routers ask for loaded first.
-Free drafts   Text that repeats earlier text is guessed from it and checked several tokens at a
-              time. No second model is needed.
+Drafts        A small draft model guesses the next few tokens and one pass checks them all. If
+              there is no draft model, text that repeats earlier text is guessed from it.
 Audit         Optional. Every stretch is recomputed with every expert, and the text is cut back
               to the first token the full model finds implausible.
 """
@@ -24,6 +24,7 @@ from mlx_lm.models import qwen3_next
 from mlx_lm.models.activations import swiglu
 from mlx_lm.models.base import create_attention_mask, create_ssm_mask
 
+from .draft import Drafter
 from .store import ExpertFile, PackedFile, Slots
 
 ARCHITECTURES = {"qwen3_next": qwen3_next}
@@ -39,7 +40,8 @@ def supports(path):
 class Settings:
     careful: float = 0.5      # tokens less certain than this get a second look; 0 = never
     warm: int = 16            # first tokens of an answer load everything the routers ask for
-    draft: int = 3            # most tokens to guess from repeated text; 0 = never
+    draft: int = 3            # most tokens to guess ahead; 0 = never
+    hope: float = 0.5         # guess on while the whole guess is at least this likely to hold
     least: float = 0.03       # router weight that makes a guess worth loading
     audit: bool = False
     window: int = 64          # tokens between audits
@@ -74,7 +76,7 @@ class Stats:
 
 
 class Engine:
-    def __init__(self, path, memory_gb=6.0, workers=16, packed=None):
+    def __init__(self, path, memory_gb=6.0, workers=16, packed=None, drafter=None):
         path = Path(path)
         self.config = json.loads((path / "config.json").read_text())
         arch = ARCHITECTURES[self.config["model_type"]]
@@ -100,6 +102,10 @@ class Engine:
         self.decay = 0.5 ** (1 / 32)
         self.missed = np.zeros(everything, bool)  # strong picks the last pass had to do without
         self.pool = ThreadPoolExecutor(workers)
+        self.drafter = Drafter(drafter) if drafter else None
+        self.taps = self.drafter.taps if drafter else ()  # layers whose output it reads
+        self.tapped = []
+        self.trace = {}  # what the recurrent layers saw in the last pass
 
     def _load_model(self, arch, path, q):
         model = arch.Model(arch.ModelArgs.from_dict(self.config))
@@ -138,9 +144,9 @@ class Engine:
         """
         m, n = self.model.model, len(tokens)
         h = m.embed_tokens((tokens if isinstance(tokens, mx.array) else mx.array(tokens))[None])
-        ssm = create_ssm_mask(h, caches[m.ssm_idx])
         full = create_attention_mask(h, caches[m.fa_idx])
         self.score *= self.decay ** n
+        self.tapped = []
         routes, groups = [], [range(i, min(i + group, self.layers)) for i in range(0, self.layers, group)]
         ahead = self._guess(h, groups[0], load)
         mx.async_eval(ahead)
@@ -155,8 +161,8 @@ class Engine:
                 mx.async_eval(ahead)
             for li in layers:
                 layer = m.layers[li]
-                attn = layer.linear_attn if layer.is_linear else layer.self_attn
-                h = h + attn(layer.input_layernorm(h), ssm if layer.is_linear else full, caches[li])
+                y = layer.input_layernorm(h)
+                h = h + (self._recurrent(li, y, caches[li]) if layer.is_linear else layer.self_attn(y, full, caches[li]))
                 x = layer.post_attention_layernorm(h)
                 gates = mx.softmax(layer.mlp.gate(x), axis=-1, precise=True)
                 ids = mx.argpartition(gates, kth=-self.k, axis=-1)[..., -self.k:]
@@ -167,10 +173,44 @@ class Engine:
                 y = self.multiply(mx.expand_dims(x, (-2, -3)), self.slots, slot).squeeze(-2)
                 y = (y * w[..., None].astype(x.dtype)).sum(-2)
                 h = h + y + mx.sigmoid(layer.mlp.shared_expert_gate(x)) * layer.mlp.shared_expert(x)
+                if li in self.taps:
+                    self.tapped.append(h[0])
             mx.async_eval(h, [caches[li].state for li in layers])
         logits = self.model.lm_head(m.norm(h))[0]
         mx.async_eval(logits, routes)
         return logits, routes
+
+    def _recurrent(self, li, x, cache):
+        """A gated delta layer that remembers its inputs, so its state after any token of the
+        pass can be worked out later. Same arithmetic as mlx-lm's Qwen3NextGatedDeltaNet."""
+        net, (_, n, _) = self.model.model.layers[li].linear_attn, x.shape
+        q, k, v, z, b, a = net.fix_query_key_value_ordering(net.in_proj_qkvz(x), net.in_proj_ba(x))
+        past, state = cache[0], cache[1]
+        if past is None:
+            past = mx.zeros((1, net.conv_kernel_size - 1, net.conv_dim), dtype=x.dtype)
+        seen = mx.concatenate([past, mx.concatenate([t.reshape(1, n, -1) for t in (q, k, v)], axis=-1)], axis=1)
+        out = mx.split(nn.silu(net.conv1d(seen)), [net.key_dim, 2 * net.key_dim], -1)
+        q, k = (t.reshape(1, n, net.num_k_heads, net.head_k_dim) for t in out[:2])
+        v = out[2].reshape(1, n, net.num_v_heads, net.head_v_dim)
+        q, k = qwen3_next.normalize_qk(q, k, inv_scale=net.head_k_dim ** -0.5, eps=1e-6)
+        self.trace[li] = seen, (q, k, v, a, b), state
+        y, cache[1] = qwen3_next.gated_delta_update(q, k, v, a, b, net.A_log, net.dt_bias, state, None)
+        cache[0] = mx.contiguous(seen[:, n:])
+        return net.out_proj(net.norm(y, z).reshape(1, n, -1))
+
+    def _keep(self, caches, n, kept):
+        """Takes the state back to just after the first `kept` of the `n` tokens of the last pass."""
+        if kept == n:
+            return
+        for li, c in enumerate(caches):
+            if hasattr(c, "offset"):
+                c.offset -= n - kept  # later entries are overwritten
+                continue
+            seen, inputs, state = self.trace[li]
+            net = self.model.model.layers[li].linear_attn
+            c[0] = mx.contiguous(seen[:, kept:kept + net.conv_kernel_size - 1])
+            c[1] = qwen3_next.gated_delta_update(*(t[:, :kept] for t in inputs), net.A_log, net.dt_bias,
+                                                 state, None)[1] if kept else state
 
     def _guess(self, h, layers, load):
         """(expert ids, router weights) the coming layers would pick from the state so far."""
@@ -244,6 +284,7 @@ class Engine:
         n = len(tokens)
         fade = self.decay ** np.arange(n - 1, -1, -1)
         self.score *= self.decay ** n
+        self.tapped = []
         for li, layer in enumerate(m.layers):
             attn = layer.linear_attn if layer.is_linear else layer.self_attn
             h = h + attn(layer.input_layernorm(h), ssm if layer.is_linear else full, caches[li])
@@ -258,6 +299,8 @@ class Engine:
             y = self._all_experts(x, li, picks, w, stats)
             h = h + (y + mx.sigmoid(layer.mlp.shared_expert_gate(x)) * layer.mlp.shared_expert(x))[None]
             mx.eval(h, caches[li].state)
+            if li in self.taps:
+                self.tapped.append(h[0])
         return self.model.lm_head(m.norm(h))[0]
 
     def _all_experts(self, x, li, picks, w, stats):
@@ -320,19 +363,6 @@ class Engine:
         mx.eval([c.state for c in new])
         return new
 
-    @staticmethod
-    def _mark(caches):
-        """Cheap undo point. Key-value caches only need their length: later entries are overwritten."""
-        return [c.offset if hasattr(c, "offset") else list(c.cache) for c in caches]
-
-    @staticmethod
-    def _undo(caches, mark):
-        for c, m in zip(caches, mark):
-            if hasattr(c, "offset"):
-                c.offset = m
-            else:
-                c.cache = list(m)
-
     def _fast(self, history, caches, limit, stop, sample, s, stats):
         """Yields up to `limit` new tokens and their probabilities. `history` ends with the last
         token, which `caches` has not seen, and is extended here."""
@@ -346,34 +376,47 @@ class Engine:
             mx.eval(nxt, sure)
             return nxt.tolist(), sure.tolist(), routes
 
-        lookup, made, feed, routes, trust, wait = Lookup(history), 0, [history[-1]], None, 0.7, 0
+        lookup, made, last, routes, trust, wait = Lookup(history), 0, history[-1], None, 0.7, 0
+        drafter = self.drafter if not s.audit else None  # it cannot follow a rewind
         while made < limit:
-            draft = []
-            # Drafts pause after bad ones, and never pile up on tokens that are being replayed.
-            if s.draft and len(feed) == 1 and made >= wait:
-                draft = lookup.guess(min(s.draft, limit - made - 1))
-            mark, previous = self._mark(caches), routes
+            draft, most, previous = [], min(s.draft, limit - made - 1), routes
+            learn = previous and (lambda: self.learn(previous, stats, least=s.least))
+            if drafter and most > 0:
+                m = self.model
+                guess = drafter.guess(last, m.model.embed_tokens, m.lm_head, most)
+                mx.async_eval(guess)
+                if learn:
+                    learn()  # while the draft model runs
+                    learn = None
+                holds = np.exp(np.cumsum(np.array(guess[1])))
+                draft = guess[0].tolist()[:int((holds >= s.hope).sum())]
+            elif most > 0 and made >= wait:  # guesses from repeated text pause after bad ones
+                draft = lookup.guess(most)
             warm = made < s.warm and self.resident_share < 1
             effort = dict(group=2, load=self.k) if warm else dict(least=s.least)
-            nxt, sure, routes = run(feed + draft, len(draft) + 1,
-                                    meanwhile=previous and (lambda: self.learn(previous, stats, least=s.least)), **effort)
+            tokens = [last, *draft]
+            nxt, sure, routes = run(tokens, len(tokens), meanwhile=learn, **effort)
+            states = self.tapped
             good = 0
             while good < len(draft) and nxt[good] == draft[good]:
                 good += 1
             unsure = next((i for i in range(good + 1) if s.careful and not warm and sure[i] < np.log(s.careful)), None)
-            if unsure is not None:
-                stats.second_looks += 1
-                self._undo(caches, mark)
-                self.learn(routes, stats)
-                again, lp, routes = run(feed + draft[:unsure], 1, group=2, load=self.k)
-                new, lps, feed = [*draft[:unsure], *again], [*sure[:unsure], *lp], again
+            new, lps = nxt[:good + 1], sure[:good + 1]
+            if unsure is None:
+                self._keep(caches, len(tokens), good + 1)
+                if drafter:
+                    drafter.read(mx.concatenate(states, -1)[:good + 1])
             else:
-                new, lps = nxt[:good + 1], sure[:good + 1]
-                if good == len(draft):
-                    feed = new[-1:]
-                else:  # the state has seen wrong tokens: go back and feed the right ones next time
-                    self._undo(caches, mark)
-                    feed = feed + new
+                stats.second_looks += 1
+                self._keep(caches, len(tokens), unsure)
+                self.learn(routes, stats)
+                again, lp, routes = run(tokens[unsure:unsure + 1], 1, group=2, load=self.k)
+                new, lps = new[:unsure] + again, lps[:unsure] + lp
+                if drafter:
+                    if unsure:
+                        drafter.read(mx.concatenate(states, -1)[:unsure])
+                    drafter.read(mx.concatenate(self.tapped, -1))
+            last = new[-1]
             if draft:
                 stats.drafted += len(draft)
                 stats.accepted += min(good, len(new) - 1)
@@ -411,8 +454,12 @@ class Engine:
         sample = make_sampler(temperature, top_p)
         greedy = temperature <= 0
         caches, t0 = self.model.make_cache(), time.perf_counter()
+        if self.drafter:
+            self.drafter.reset()
         for i in range(0, len(prompt), 256):
             logits = self.exact(prompt[i:i + 256], caches)
+            if self.drafter:
+                self.drafter.read(mx.concatenate(self.tapped, -1))
         def pick(row):
             lp = row.astype(mx.float32)[None]
             return int(sample(lp - mx.logsumexp(lp, -1, keepdims=True)).item())
