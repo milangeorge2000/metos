@@ -12,6 +12,8 @@ model in `../models` and write to `../traces`. Neither is in the repository.
 | `comps.py`, `compiled.py` | Where does GPU time go? | About 22 ms per token in all. Compiling the layers did not help |
 | `ahead.py` | How much should be loaded early? | Leaving guesses under 0.03 on the SSD cut loads from 71 to 13 per token |
 | `tune.py`, `judge.py` | How fast and how good are the engine's own answers? | See the main README |
+| `drafts.py` | How good is the DFlash draft model? | First guess right 81% of the time, 1.9 of 3 right in a row, 5 ms per guess at 4 bits |
+| `parts.py` | Where does a drafted pass spend its time? | `async_eval` was blocking. Raising two MLX limits fixed most of it |
 
 ## What failed
 

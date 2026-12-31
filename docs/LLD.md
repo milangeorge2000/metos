@@ -26,9 +26,16 @@
 **Safe overwriting.** When step 1 returns, every group before the previous one has finished. So
 slots are taken only from layers outside the previous and the current group.
 
-**Undo.** Key-value caches are cut by length. Recurrent layers keep the arrays from before the
-pass, which costs nothing because MLX arrays are not changed in place. After a wrong draft, the
-right tokens are fed again as part of the next pass.
+**Going back.** After a wrong draft the state must return to the last right token. Key-value caches
+are cut by length. A recurrent layer keeps the inputs of its last pass and its state before it, and
+`_keep()` runs only its small recurrence again over the tokens that stay. No token is replayed.
+
+**Drafts.** `draft.py` is an MLX port of DFlash at 4 bits. It reads the output of five layers of
+the big model for every accepted token, and guesses while Python does its bookkeeping. Guesses are
+used as long as all of them together are at least 50% likely to hold.
+
+**MLX limits.** `metos/__init__.py` raises `MLX_MAX_OPS_PER_BUFFER` and `MLX_MAX_MB_PER_BUFFER`
+before MLX is imported. With the defaults, `async_eval` blocked for about 19 ms per pass, now 7.
 
 **`exact()`** runs many tokens with every expert: for the prompt, audits and full-model mode.
 Absent experts pass through two scratch pools of 32: while the GPU uses one, the SSD fills the

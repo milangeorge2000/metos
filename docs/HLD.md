@@ -23,7 +23,8 @@ the missing ones: a layer cannot finish until its experts arrive, and a token pa
    of an answer, when memory still holds the wrong experts, are always computed this way.
 3. **Repacked experts.** Before first use the experts are written to one file at 3 bits, each in
    one continuous piece. An expert then needs one read instead of nine.
-4. **Free drafts.** Text that repeats earlier text is guessed from it and checked in one pass.
+4. **Drafts.** A small draft model (DFlash) guesses up to three tokens, and one pass checks them.
+   It is downloaded with the model. Without it, text that repeats earlier text is guessed from it.
 5. **Audit (optional).** Every 64 tokens the stretch is recomputed with every expert. If the full
    model finds a token implausible, the text is cut there and generation continues from the full
    model's token. This was the first design. It works, but costs more time than it saves.
